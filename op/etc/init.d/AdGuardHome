@@ -5,8 +5,7 @@
 #   /tmp/AdGuardHome
 # The configuration file is read and written at:
 #   /usr/raspberry/AdGuardHome.yaml
-# so changes made in the web UI survive reboots. Keep that file in
-# /etc/sysupgrade.conf if the settings should also survive sysupgrade.
+# so changes made in the web UI survive reboots.
 
 USE_PROCD=1
 START=50
@@ -27,4 +26,23 @@ start_service() {
 	procd_set_param stderr 1
 	procd_set_param pidfile /var/run/AdGuardHome.pid
 	procd_close_instance
+
+	# If /tmp was cleared at boot, AGH starts before WAN is usable and cannot
+	# download its filter lists.  Wait for WAN, then restart once if the
+	# filter cache is still empty so the lists are fetched.
+	(
+		i=0
+		while [ "$i" -lt 60 ]; do
+			sleep 5
+			i=$((i+1))
+			ubus call network.interface.wan status 2>/dev/null | grep -q '"up": true' || continue
+			[ -f /tmp/AdGuardHome/.filters-refreshed ] && exit 0
+			[ -d /tmp/AdGuardHome/data/filters ] || exit 0
+			[ -n "$(ls -A /tmp/AdGuardHome/data/filters 2>/dev/null)" ] && exit 0
+			touch /tmp/AdGuardHome/.filters-refreshed
+			logger -t AdGuardHome "filter cache empty after WAN up, restarting to fetch filters"
+			/etc/init.d/AdGuardHome restart
+			exit 0
+		done
+	) >/dev/null 2>&1 &
 }
