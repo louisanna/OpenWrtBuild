@@ -1,0 +1,12 @@
+#!/bin/sh
+# Drop the ISP OLT 0xfffa "loopback" broadcast frames on the WAN device
+# before they reach the stack.  They are harmless (no protocol handler) but
+# were counted in eth0 rx_dropped at roughly 4 packets per second.
+
+[ "$ACTION" = "ifup" ] || exit 0
+[ "$INTERFACE" = "wan" ] || exit 0
+
+nft delete table netdev dropbcast 2>/dev/null
+nft add table netdev dropbcast
+nft add chain netdev dropbcast ingress '{ type filter hook ingress device "eth0" priority -500; policy accept; }'
+nft add rule netdev dropbcast ingress ether type 0xfffa counter drop
