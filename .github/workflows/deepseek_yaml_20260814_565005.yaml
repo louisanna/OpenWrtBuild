@@ -12,9 +12,7 @@ on:
 
 env:
   REPO_URL: https://github.com/openwrt/openwrt.git
-  CONFIG_FILE: example.config
   CUSTOM_SCRIPT_2: script2.sh
-  STORE_PRODUCTS: false
   STORE_FIRMWARE: true
   RELEASE_FIRMWARE: false
   TIME_ZONE: Asia/Shanghai
@@ -22,18 +20,20 @@ env:
 
 jobs:
   check:
-    name: Check latest stable version & plugin update
+    name: Check latest stable version, plugin and AdGuardHome
     runs-on: ubuntu-24.04
     outputs:
       stable_tag: ${{ steps.get-version.outputs.stable_tag }}
       stable_version: ${{ steps.get-version.outputs.stable_version }}
       repo_branch: ${{ steps.get-version.outputs.repo_branch }}
-      new_version: ${{ steps.set-outputs.outputs.new_version }}
-      plugin_updated: ${{ steps.plugin-check.outputs.plugin_updated }}
+      new_version: ${{ steps.update-check.outputs.new_version }}
+      plugin_updated: ${{ steps.update-check.outputs.plugin_updated }}
+      agh_updated: ${{ steps.update-check.outputs.agh_updated }}
       combined_sha: ${{ steps.bandix-sha.outputs.combined_sha }}
       agh_tag: ${{ steps.agh-version.outputs.agh_tag }}
       agh_version: ${{ steps.agh-version.outputs.agh_version }}
-      agh_updated: ${{ steps.agh-check.outputs.agh_updated }}
+      state_key: ${{ steps.state-key.outputs.key }}
+      state_changed: ${{ steps.update-check.outputs.state_changed }}
     steps:
       - name: Get latest stable version
         id: get-version
@@ -48,59 +48,21 @@ jobs:
           echo "stable_version=$STABLE_VERSION" >> $GITHUB_OUTPUT
           echo "stable_version=$STABLE_VERSION" >> $GITHUB_ENV
 
-      - name: Restore system-version cache (marker written by a successful build only)
-        id: check-cache-version
-        uses: actions/cache/restore@v5
-        with:
-          path: .version-cache
-          key: version-${{ steps.get-version.outputs.stable_version }}
-
-      - name: Set outputs (system version)
-        id: set-outputs
-        run: |
-          if [ "${{ steps.check-cache-version.outputs.cache-hit }}" != "true" ]; then
-            echo "new_version=true" >> $GITHUB_OUTPUT
-            echo "No cached build for this version: build must succeed before it is recorded"
-          else
-            echo "new_version=false" >> $GITHUB_OUTPUT
-          fi
-
       - name: Get bandix-plus latest SHA (LuCI + backend)
         id: bandix-sha
         run: |
           set -e
           LUCI_SHA=$(git ls-remote https://github.com/timsaya/luci-app-bandix-plus.git HEAD | awk '{print $1}')
           BACKEND_SHA=$(git ls-remote https://github.com/timsaya/openwrt-bandix-plus.git HEAD | awk '{print $1}')
-
           [ -z "$LUCI_SHA" ] && echo "Error: Failed to get luci-app-bandix-plus SHA" && exit 1
           [ -z "$BACKEND_SHA" ] && echo "Error: Failed to get openwrt-bandix-plus SHA" && exit 1
-
           COMBINED_SHA="${LUCI_SHA}-${BACKEND_SHA}"
           echo "LuCI SHA: $LUCI_SHA"
           echo "Backend SHA: $BACKEND_SHA"
           echo "Combined SHA: $COMBINED_SHA"
-
           echo "luci_sha=$LUCI_SHA" >> $GITHUB_OUTPUT
           echo "backend_sha=$BACKEND_SHA" >> $GITHUB_OUTPUT
           echo "combined_sha=$COMBINED_SHA" >> $GITHUB_OUTPUT
-
-      - name: Restore bandix-plus plugin SHA cache (marker written by a successful build only)
-        id: cache-bandix-sha
-        uses: actions/cache/restore@v5
-        with:
-          path: .plugin-cache/bandix-sha
-          key: bandix-plus-sha-${{ steps.bandix-sha.outputs.combined_sha }}
-
-      - name: Check bandix-plus update
-        id: plugin-check
-        run: |
-          if [ "${{ steps.cache-bandix-sha.outputs.cache-hit }}" == "true" ]; then
-            echo "plugin_updated=false" >> $GITHUB_OUTPUT
-            echo "Plugin not updated"
-          else
-            echo "plugin_updated=true" >> $GITHUB_OUTPUT
-            echo "Plugin updated: ${{ steps.bandix-sha.outputs.combined_sha }}"
-          fi
 
       - name: Get latest AdGuardHome release
         id: agh-version
@@ -112,43 +74,61 @@ jobs:
           echo "agh_tag=$AGH_TAG" >> $GITHUB_OUTPUT
           echo "agh_version=${AGH_TAG#v}" >> $GITHUB_OUTPUT
 
-      - name: Restore AdGuardHome version cache (marker written by a successful build only)
-        id: cache-agh
+      - name: Compute build state key
+        id: state-key
+        run: |
+          KEY=$(printf '%s|%s|%s' \
+            "${{ steps.get-version.outputs.stable_version }}" \
+            "${{ steps.bandix-sha.outputs.combined_sha }}" \
+            "${{ steps.agh-version.outputs.agh_version }}" | sha256sum | cut -c1-16)
+          echo "key=$KEY" >> $GITHUB_OUTPUT
+
+      - name: Restore build state cache
+        id: cache-state
         uses: actions/cache/restore@v5
         with:
-          path: .agh-cache
-          key: adguardhome-${{ steps.agh-version.outputs.agh_version }}
+          path: .build-state
+          key: build-state-${{ steps.state-key.outputs.key }}
+          restore-keys: |
+            build-state-
 
-      - name: Check AdGuardHome update
-        id: agh-check
+      - name: Determine updates
+        id: update-check
         run: |
-          if [ "${{ steps.cache-agh.outputs.cache-hit }}" == "true" ]; then
-            echo "agh_updated=false" >> $GITHUB_OUTPUT
-            echo "AdGuardHome not updated"
-          else
-            echo "agh_updated=true" >> $GITHUB_OUTPUT
-            echo "AdGuardHome updated: ${{ steps.agh-version.outputs.agh_version }}"
+          prev_system=""; prev_bandix=""; prev_agh=""
+          if [ -f .build-state/state.txt ]; then
+            prev_system=$(sed -n 's/^system=//p' .build-state/state.txt | head -1)
+            prev_bandix=$(sed -n 's/^bandix=//p' .build-state/state.txt | head -1)
+            prev_agh=$(sed -n 's/^agh=//p' .build-state/state.txt | head -1)
           fi
+          cur_system="${{ steps.get-version.outputs.stable_version }}"
+          cur_bandix="${{ steps.bandix-sha.outputs.combined_sha }}"
+          cur_agh="${{ steps.agh-version.outputs.agh_version }}"
+          if [ "$cur_system" != "$prev_system" ]; then echo "new_version=true" >> $GITHUB_OUTPUT; else echo "new_version=false" >> $GITHUB_OUTPUT; fi
+          if [ "$cur_bandix" != "$prev_bandix" ]; then echo "plugin_updated=true" >> $GITHUB_OUTPUT; else echo "plugin_updated=false" >> $GITHUB_OUTPUT; fi
+          if [ "$cur_agh" != "$prev_agh" ]; then echo "agh_updated=true" >> $GITHUB_OUTPUT; else echo "agh_updated=false" >> $GITHUB_OUTPUT; fi
+          if [ "$cur_system" = "$prev_system" ] && [ "$cur_bandix" = "$prev_bandix" ] && [ "$cur_agh" = "$prev_agh" ]; then
+            echo "state_changed=false" >> $GITHUB_OUTPUT
+          else
+            echo "state_changed=true" >> $GITHUB_OUTPUT
+          fi
+          echo "Previous: system=$prev_system bandix=$prev_bandix agh=$prev_agh"
+          echo "Current:  system=$cur_system bandix=$cur_bandix agh=$cur_agh"
 
-  notify-no-update:
-    name: Notify no update
-    runs-on: ubuntu-24.04
-    needs: check
-    if: |
-      needs.check.outputs.new_version == 'false' &&
-      needs.check.outputs.plugin_updated == 'false' &&
-      needs.check.outputs.agh_updated == 'false' &&
-      github.event_name == 'schedule'
-    steps:
       - name: Send Bark Notification - No Update
-        if: env.BARK_KEY != ''
+        if: |
+          env.BARK_KEY != '' &&
+          github.event_name == 'schedule' &&
+          steps.update-check.outputs.new_version == 'false' &&
+          steps.update-check.outputs.plugin_updated == 'false' &&
+          steps.update-check.outputs.agh_updated == 'false'
         run: |
           TITLE="OpenWRT 无更新（定时检测）"
           BODY=$(printf '%s\n' \
-            "当前最新版本: ${{ needs.check.outputs.stable_tag }}" \
-            "分支: ${{ needs.check.outputs.repo_branch }}" \
+            "当前最新版本: ${{ steps.get-version.outputs.stable_tag }}" \
+            "分支: ${{ steps.get-version.outputs.repo_branch }}" \
             "插件 bandix-plus（LuCI + 后端）无更新" \
-            "AdGuardHome: ${{ needs.check.outputs.agh_version }} 无更新" \
+            "AdGuardHome: ${{ steps.agh-version.outputs.agh_version }} 无更新" \
             "触发方式: 定时任务")
           jq -n --arg title "$TITLE" --arg body "$BODY" \
             --arg group "OpenWRT 编译" \
@@ -272,8 +252,6 @@ jobs:
             echo "Error: feeds.conf download failed or empty"
             exit 1
           fi
-          # 自定义脚本1（已注释）
-          #[ -f $GITHUB_WORKSPACE/$CUSTOM_SCRIPT_1 ] && chmod +x $GITHUB_WORKSPACE/$CUSTOM_SCRIPT_1 && $GITHUB_WORKSPACE/$CUSTOM_SCRIPT_1
           ./scripts/feeds update -a && ./scripts/feeds install -a
 
       - name: Run custom-script-2 (Download official config & append packages)
@@ -409,40 +387,24 @@ jobs:
           name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}
 
-      # Cache markers are written only after a successful build. When the build
-      # fails, nothing is saved here, so the next scheduled run still sees
-      # new_version/plugin_updated as true and retries instead of skipping.
-      - name: Mark built version/plugin (success only)
-        if: success()
+      # The build-state marker is written only after a successful build.  On
+      # failure nothing is saved, so the next schedule still sees the change.
+      - name: Mark build state (success only)
+        if: success() && needs.check.outputs.state_changed == 'true'
         run: |
-          mkdir -p .version-cache .plugin-cache .agh-cache
-          echo "${{ needs.check.outputs.stable_version }}" > .version-cache/version
-          echo "${{ needs.check.outputs.combined_sha }}" > .plugin-cache/bandix-sha
-          echo "${{ needs.check.outputs.agh_version }}" > .agh-cache/version
+          mkdir -p .build-state
+          printf 'system=%s\nbandix=%s\nagh=%s\n' \
+            "${{ needs.check.outputs.stable_version }}" \
+            "${{ needs.check.outputs.combined_sha }}" \
+            "${{ needs.check.outputs.agh_version }}" > .build-state/state.txt
 
-      - name: Save system-version cache (after successful build)
-        if: success() && needs.check.outputs.new_version == 'true'
+      - name: Save build state cache (after successful build)
+        if: success() && needs.check.outputs.state_changed == 'true'
         uses: actions/cache/save@v5
         continue-on-error: true
         with:
-          path: .version-cache
-          key: version-${{ needs.check.outputs.stable_version }}
-
-      - name: Save bandix-plus cache (after successful build)
-        if: success() && needs.check.outputs.plugin_updated == 'true'
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: .plugin-cache/bandix-sha
-          key: bandix-plus-sha-${{ needs.check.outputs.combined_sha }}
-
-      - name: Save AdGuardHome cache (after successful build)
-        if: success() && needs.check.outputs.agh_updated == 'true'
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: .agh-cache
-          key: adguardhome-${{ needs.check.outputs.agh_version }}
+          path: .build-state
+          key: build-state-${{ needs.check.outputs.state_key }}
 
       - name: Generate release tag & Upload
         if: env.RELEASE_FIRMWARE == 'true' && steps.compile.outputs.status == 'success'
@@ -454,10 +416,15 @@ jobs:
             - Source: ${{ env.REPO_URL }} tag:${{ env.STABLE_TAG }}
           files: ${{ env.FIRMWARE }}/*
 
-      - name: Collect build info
-        id: build-info
-        if: always()
+      - name: Send Bark Notification (POST)
+        if: always() && env.BARK_KEY != ''
         run: |
+          if [ "${{ steps.compile.outputs.status }}" == "success" ]; then
+            TITLE="OpenWRT 编译完成"
+          else
+            TITLE="OpenWRT 编译失败"
+          fi
+
           if [ "${{ github.event.inputs.force-build }}" == "true" ] && [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
             TRIGGER="手动强制构建"
           elif [ "${{ needs.check.outputs.new_version }}" == "true" ]; then
@@ -467,7 +434,7 @@ jobs:
           elif [ "${{ needs.check.outputs.agh_updated }}" == "true" ]; then
             TRIGGER="AdGuardHome 更新"
           else
-            TRIGGER="未知触发"
+            TRIGGER="无更新（强制构建）"
           fi
 
           if [ "${{ needs.check.outputs.new_version }}" == "true" ]; then
@@ -502,35 +469,23 @@ jobs:
             CACHE_SIZE="无"
           fi
 
-          echo "trigger=$TRIGGER" >> $GITHUB_OUTPUT
-          echo "version_status=$VERSION_STATUS" >> $GITHUB_OUTPUT
-          echo "plugin_status=$PLUGIN_STATUS" >> $GITHUB_OUTPUT
-          echo "agh_status=$AGH_STATUS" >> $GITHUB_OUTPUT
-          echo "cache_status=$CACHE_STATUS" >> $GITHUB_OUTPUT
-          echo "cache_size=$CACHE_SIZE" >> $GITHUB_OUTPUT
-
-      - name: Send Bark Notification (POST)
-        if: always() && env.BARK_KEY != ''
-        run: |
           if [ "${{ steps.compile.outputs.status }}" == "success" ]; then
-            TITLE="OpenWRT 编译完成"
             BODY=$(printf '%s\n' \
               "版本: $STABLE_TAG" \
               "分支: $REPO_BRANCH" \
-              "触发原因: ${{ steps.build-info.outputs.trigger }}" \
-              "状态: ${{ steps.build-info.outputs.version_status }}" \
-              "插件: ${{ steps.build-info.outputs.plugin_status }}" \
-              "AdGuardHome: ${{ steps.build-info.outputs.agh_status }}" \
-              "Toolchain缓存: ${{ steps.build-info.outputs.cache_status }} (${{ steps.build-info.outputs.cache_size }})")
+              "触发原因: $TRIGGER" \
+              "状态: $VERSION_STATUS" \
+              "插件: $PLUGIN_STATUS" \
+              "AdGuardHome: $AGH_STATUS" \
+              "Toolchain缓存: $CACHE_STATUS ($CACHE_SIZE)")
           else
-            TITLE="OpenWRT 编译失败"
             BODY=$(printf '%s\n' \
               "编译过程出现问题，请检查 GitHub Actions 日志。" \
-              "触发原因: ${{ steps.build-info.outputs.trigger }}" \
-              "状态: ${{ steps.build-info.outputs.version_status }}" \
-              "插件: ${{ steps.build-info.outputs.plugin_status }}" \
-              "AdGuardHome: ${{ steps.build-info.outputs.agh_status }}" \
-              "Toolchain缓存: ${{ steps.build-info.outputs.cache_status }}")
+              "触发原因: $TRIGGER" \
+              "状态: $VERSION_STATUS" \
+              "插件: $PLUGIN_STATUS" \
+              "AdGuardHome: $AGH_STATUS" \
+              "Toolchain缓存: $CACHE_STATUS")
           fi
           jq -n --arg title "$TITLE" --arg body "$BODY" \
             --arg group "OpenWRT 编译" \
