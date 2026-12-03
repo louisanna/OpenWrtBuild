@@ -31,6 +31,9 @@ jobs:
       new_version: ${{ steps.set-outputs.outputs.new_version }}
       plugin_updated: ${{ steps.plugin-check.outputs.plugin_updated }}
       combined_sha: ${{ steps.bandix-sha.outputs.combined_sha }}
+      agh_tag: ${{ steps.agh-version.outputs.agh_tag }}
+      agh_version: ${{ steps.agh-version.outputs.agh_version }}
+      agh_updated: ${{ steps.agh-check.outputs.agh_updated }}
     steps:
       - name: Get latest stable version
         id: get-version
@@ -99,6 +102,34 @@ jobs:
             echo "Plugin updated: ${{ steps.bandix-sha.outputs.combined_sha }}"
           fi
 
+      - name: Get latest AdGuardHome release
+        id: agh-version
+        run: |
+          set -e
+          AGH_TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/AdguardTeam/AdGuardHome/releases/latest | sed 's#.*/tag/##')
+          [ -z "$AGH_TAG" ] && echo "Error: Failed to get AdGuardHome tag" && exit 1
+          echo "AdGuardHome tag: $AGH_TAG"
+          echo "agh_tag=$AGH_TAG" >> $GITHUB_OUTPUT
+          echo "agh_version=${AGH_TAG#v}" >> $GITHUB_OUTPUT
+
+      - name: Restore AdGuardHome version cache (marker written by a successful build only)
+        id: cache-agh
+        uses: actions/cache/restore@v5
+        with:
+          path: .agh-cache
+          key: adguardhome-${{ steps.agh-version.outputs.agh_version }}
+
+      - name: Check AdGuardHome update
+        id: agh-check
+        run: |
+          if [ "${{ steps.cache-agh.outputs.cache-hit }}" == "true" ]; then
+            echo "agh_updated=false" >> $GITHUB_OUTPUT
+            echo "AdGuardHome not updated"
+          else
+            echo "agh_updated=true" >> $GITHUB_OUTPUT
+            echo "AdGuardHome updated: ${{ steps.agh-version.outputs.agh_version }}"
+          fi
+
   notify-no-update:
     name: Notify no update
     runs-on: ubuntu-24.04
@@ -106,6 +137,7 @@ jobs:
     if: |
       needs.check.outputs.new_version == 'false' &&
       needs.check.outputs.plugin_updated == 'false' &&
+      needs.check.outputs.agh_updated == 'false' &&
       github.event_name == 'schedule'
     steps:
       - name: Send Bark Notification - No Update
@@ -116,6 +148,7 @@ jobs:
             "当前最新版本: ${{ needs.check.outputs.stable_tag }}" \
             "分支: ${{ needs.check.outputs.repo_branch }}" \
             "插件 bandix-plus（LuCI + 后端）无更新" \
+            "AdGuardHome: ${{ needs.check.outputs.agh_version }} 无更新" \
             "触发方式: 定时任务")
           jq -n --arg title "$TITLE" --arg body "$BODY" \
             --arg group "OpenWRT 编译" \
@@ -134,12 +167,15 @@ jobs:
     if: |
       (needs.check.outputs.new_version == 'true') ||
       (needs.check.outputs.plugin_updated == 'true') ||
+      (needs.check.outputs.agh_updated == 'true') ||
       (github.event.inputs.force-build == 'true')
     permissions:
       contents: write
     env:
       STABLE_TAG: ${{ needs.check.outputs.stable_tag }}
       REPO_BRANCH: ${{ needs.check.outputs.repo_branch }}
+      AGH_TAG: ${{ needs.check.outputs.agh_tag }}
+      AGH_VERSION: ${{ needs.check.outputs.agh_version }}
 
     steps:
       - name: Checkout
@@ -208,7 +244,7 @@ jobs:
             BARK_KEY="$BARK_KEY" python3 -c "import os;p='op/usr/raspberry/check_updates.sh';s=open(p).read();open(p,'w').write(s.replace('__BARK_KEY__', os.environ['BARK_KEY']))"
           fi
 
-          wget -P op/usr/raspberry/ https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/AdGuardHome_linux_amd64.tar.gz
+          wget -P op/usr/raspberry/ "https://github.com/AdguardTeam/AdGuardHome/releases/download/${AGH_TAG}/AdGuardHome_linux_amd64.tar.gz"
 
           find op/etc/init.d op/etc/hotplug.d op/etc/ppp -type f 2>/dev/null | \
           while read -r file; do
@@ -379,9 +415,10 @@ jobs:
       - name: Mark built version/plugin (success only)
         if: success()
         run: |
-          mkdir -p .version-cache .plugin-cache
+          mkdir -p .version-cache .plugin-cache .agh-cache
           echo "${{ needs.check.outputs.stable_version }}" > .version-cache/version
           echo "${{ needs.check.outputs.combined_sha }}" > .plugin-cache/bandix-sha
+          echo "${{ needs.check.outputs.agh_version }}" > .agh-cache/version
 
       - name: Save system-version cache (after successful build)
         if: success() && needs.check.outputs.new_version == 'true'
@@ -398,6 +435,14 @@ jobs:
         with:
           path: .plugin-cache/bandix-sha
           key: bandix-plus-sha-${{ needs.check.outputs.combined_sha }}
+
+      - name: Save AdGuardHome cache (after successful build)
+        if: success() && needs.check.outputs.agh_updated == 'true'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: .agh-cache
+          key: adguardhome-${{ needs.check.outputs.agh_version }}
 
       - name: Generate release tag & Upload
         if: env.RELEASE_FIRMWARE == 'true' && steps.compile.outputs.status == 'success'
@@ -419,6 +464,8 @@ jobs:
             TRIGGER="系统版本更新"
           elif [ "${{ needs.check.outputs.plugin_updated }}" == "true" ]; then
             TRIGGER="插件 bandix-plus 更新"
+          elif [ "${{ needs.check.outputs.agh_updated }}" == "true" ]; then
+            TRIGGER="AdGuardHome 更新"
           else
             TRIGGER="未知触发"
           fi
@@ -433,6 +480,12 @@ jobs:
             PLUGIN_STATUS="bandix-plus 有更新"
           else
             PLUGIN_STATUS="bandix-plus 无更新"
+          fi
+
+          if [ "${{ needs.check.outputs.agh_updated }}" == "true" ]; then
+            AGH_STATUS="AdGuardHome ${{ needs.check.outputs.agh_version }} 有更新"
+          else
+            AGH_STATUS="AdGuardHome 无更新"
           fi
 
           CACHE_HIT="${{ steps.cache-toolchain.outputs.cache-hit }}"
@@ -452,6 +505,7 @@ jobs:
           echo "trigger=$TRIGGER" >> $GITHUB_OUTPUT
           echo "version_status=$VERSION_STATUS" >> $GITHUB_OUTPUT
           echo "plugin_status=$PLUGIN_STATUS" >> $GITHUB_OUTPUT
+          echo "agh_status=$AGH_STATUS" >> $GITHUB_OUTPUT
           echo "cache_status=$CACHE_STATUS" >> $GITHUB_OUTPUT
           echo "cache_size=$CACHE_SIZE" >> $GITHUB_OUTPUT
 
@@ -466,6 +520,7 @@ jobs:
               "触发原因: ${{ steps.build-info.outputs.trigger }}" \
               "状态: ${{ steps.build-info.outputs.version_status }}" \
               "插件: ${{ steps.build-info.outputs.plugin_status }}" \
+              "AdGuardHome: ${{ steps.build-info.outputs.agh_status }}" \
               "Toolchain缓存: ${{ steps.build-info.outputs.cache_status }} (${{ steps.build-info.outputs.cache_size }})")
           else
             TITLE="OpenWRT 编译失败"
@@ -474,6 +529,7 @@ jobs:
               "触发原因: ${{ steps.build-info.outputs.trigger }}" \
               "状态: ${{ steps.build-info.outputs.version_status }}" \
               "插件: ${{ steps.build-info.outputs.plugin_status }}" \
+              "AdGuardHome: ${{ steps.build-info.outputs.agh_status }}" \
               "Toolchain缓存: ${{ steps.build-info.outputs.cache_status }}")
           fi
           jq -n --arg title "$TITLE" --arg body "$BODY" \
