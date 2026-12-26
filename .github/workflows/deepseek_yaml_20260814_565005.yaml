@@ -137,7 +137,7 @@ jobs:
             '{title: $title, body: $body, group: $group, icon: $icon}' > /tmp/bark.json
           HTTP=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X POST \
             -H "Content-Type: application/json" --data-binary @/tmp/bark.json \
-            "https://bark.free.svipss.top/$BARK_KEY") || HTTP="000"
+            "http://bark.free.svipss.top/$BARK_KEY") || HTTP="000"
           echo "bark push (no-update): http=$HTTP"
           rm -f /tmp/bark.json
 
@@ -495,7 +495,7 @@ jobs:
             '{title: $title, body: $body, group: $group, icon: $icon}' > /tmp/bark.json
           HTTP=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X POST \
             -H "Content-Type: application/json" --data-binary @/tmp/bark.json \
-            "https://bark.free.svipss.top/$BARK_KEY") || HTTP="000"
+            "http://bark.free.svipss.top/$BARK_KEY") || HTTP="000"
           echo "bark push (build): http=$HTTP status=${{ steps.compile.outputs.status }}"
           rm -f /tmp/bark.json
 

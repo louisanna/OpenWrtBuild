@@ -1,7 +1,7 @@
 #!/bin/sh
 
 # Bark 推送地址（构建时由 BARK_KEY secret 注入）
-BARK_URL="https://bark.free.svipss.top/__BARK_KEY__/"
+BARK_URL="http://bark.free.svipss.top/__BARK_KEY__/"
 
 # 没有注入 key 就不发通知
 case "$BARK_URL" in
